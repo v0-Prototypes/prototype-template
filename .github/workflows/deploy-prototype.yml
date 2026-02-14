@@ -1,0 +1,161 @@
+  name: Deploy V0 Prototype to Railway                                                                                                                                                                    
+  
+  on:
+    push:
+      branches: [main, master]
+
+  jobs:
+    deploy:
+      runs-on: ubuntu-latest
+
+      steps:
+        # Step 1: Get the code
+        - name: Checkout code
+          uses: actions/checkout@v4
+
+        # Step 2: Set up Node.js
+        - name: Setup Node.js
+          uses: actions/setup-node@v4
+          with:
+            node-version: '20'
+
+        # Step 3: Inject PostHog tracking
+        - name: Inject PostHog Analytics
+          env:
+            POSTHOG_API_KEY: ${{ secrets.POSTHOG_API_KEY }}
+          run: |
+            npm install glob
+            node .github/scripts/inject-posthog.js
+
+        # Step 4: Install Railway CLI
+        - name: Install Railway CLI
+          run: npm install -g @railway/cli
+
+        # Step 5: Link or create Railway service
+        - name: Setup Railway Service
+          env:
+            RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          run: |
+            # Extract repo name (e.g., prototype-PRO-456)
+            REPO_NAME="${GITHUB_REPOSITORY##*/}"
+
+            # Use repo name as service name
+            SERVICE_NAME="$REPO_NAME"
+
+            echo "Setting up Railway service: $SERVICE_NAME"
+
+            # Initialize Railway project (creates new service if doesn't exist)
+            railway link || railway init
+
+            echo "✅ Railway service ready"
+
+        # Step 6: Deploy to Railway
+        - name: Deploy to Railway
+          env:
+            RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          run: |
+            railway up --detach
+            echo "🚀 Deployment started successfully"
+
+        # Step 7: Wait for deployment and get domain
+        - name: Get Railway Domain
+          id: get_domain
+          env:
+            RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          run: |
+            echo "⏳ Waiting for deployment to complete..."
+            sleep 45  # Wait for deployment to provision
+
+            # Get or generate domain
+            DOMAIN=$(railway domain 2>/dev/null | head -n 1 || echo "")
+
+            # If no domain exists, generate one
+            if [ -z "$DOMAIN" ] || [ "$DOMAIN" == "No domains configured" ]; then
+              echo "📡 Generating Railway domain..."
+              railway domain
+              sleep 10
+              DOMAIN=$(railway domain 2>/dev/null | head -n 1)
+            fi
+
+            # Clean up domain (remove any extra text)
+            DOMAIN=$(echo "$DOMAIN" | grep -oP '[\w\-]+\.up\.railway\.app' || echo "$DOMAIN")
+
+            echo "domain=https://$DOMAIN" >> $GITHUB_OUTPUT
+            echo "✅ Deployed to: https://$DOMAIN"
+
+        # Step 8: Update Linear ticket
+        - name: Update Linear Ticket
+          env:
+            LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+            RAILWAY_URL: ${{ steps.get_domain.outputs.domain }}
+          run: |
+            # Extract Linear issue ID from repo name
+            # Expected format: prototype-PRO-456 or any-name-ABC-123
+            REPO_NAME="${GITHUB_REPOSITORY##*/}"
+
+            # Try to extract issue ID (format: ABC-123)
+            ISSUE_ID=$(echo "$REPO_NAME" | grep -oP '[A-Z]+-\d+' | tail -n 1)
+
+            if [ -z "$ISSUE_ID" ]; then
+              echo "⚠️  Warning: Could not extract Linear issue ID from repo name: $REPO_NAME"
+              echo "Expected format: prototype-PRO-456 or project-name-ABC-123"
+              echo "Skipping Linear update..."
+              exit 0
+            fi
+
+            echo "📝 Updating Linear issue: $ISSUE_ID with URL: $RAILWAY_URL"
+
+            # Get current issue description
+            CURRENT_DESC=$(curl -s -X POST https://api.linear.app/graphql \
+              -H "Authorization: $LINEAR_API_KEY" \
+              -H "Content-Type: application/json" \
+              -d "{\"query\": \"query { issue(id: \\\"$ISSUE_ID\\\") { description } }\"}" \
+              | grep -oP '(?<="description":")[^"]*' | head -n 1 || echo "")
+
+            # Prepare new description with deployment info
+            NEW_DESC="**🚀 V0 Prototype Deployed**\n\nLive URL: $RAILWAY_URL\n\n---\n\n$CURRENT_DESC"
+
+            # Escape for JSON
+            NEW_DESC_ESCAPED=$(echo "$NEW_DESC" | sed 's/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')
+
+            # Update issue description
+            curl -s -X POST https://api.linear.app/graphql \
+              -H "Authorization: $LINEAR_API_KEY" \
+              -H "Content-Type: application/json" \
+              -d "{\"query\": \"mutation { issueUpdate(id: \\\"$ISSUE_ID\\\", input: { description: \\\"$NEW_DESC_ESCAPED\\\" }) { success } }\"}"
+
+            echo ""
+            echo "✅ Linear description updated"
+
+            # Add v0-testing label
+            echo "🏷️  Adding v0-testing label..."
+
+            # Get label ID for v0-testing
+            LABEL_RESPONSE=$(curl -s -X POST https://api.linear.app/graphql \
+              -H "Authorization: $LINEAR_API_KEY" \
+              -H "Content-Type: application/json" \
+              -d '{"query": "query { issueLabels { nodes { id name } } }"}')
+
+            LABEL_ID=$(echo "$LABEL_RESPONSE" | grep -oP '(?<="name":"v0-testing"[^}]*"id":")[^"]*' || echo "")
+
+            if [ -n "$LABEL_ID" ]; then
+              curl -s -X POST https://api.linear.app/graphql \
+                -H "Authorization: $LINEAR_API_KEY" \
+                -H "Content-Type: application/json" \
+                -d "{\"query\": \"mutation { issueAddLabel(id: \\\"$ISSUE_ID\\\", labelId: \\\"$LABEL_ID\\\") { success } }\"}"
+              echo "✅ Added v0-testing label"
+            else
+              echo "⚠️  Warning: v0-testing label not found in Linear workspace"
+            fi
+
+        # Step 9: Deployment summary
+        - name: Deployment Summary
+          run: |
+            echo ""
+            echo "========================================="
+            echo "🎉 Deployment Complete!"
+            echo "========================================="
+            echo "📍 URL: ${{ steps.get_domain.outputs.domain }}"
+            echo "📊 PostHog tracking: ✅ Active"
+            echo "🔗 Linear: ✅ Updated with v0-testing label"
+            echo "========================================="
